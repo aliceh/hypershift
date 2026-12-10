@@ -1,17 +1,19 @@
 # MCS-1421 — Data plane diagnostics for hosted clusters
 
-A management cluster observer collects diagnostics about the customer cluster's
-data plane. HyperShift creates one internal `DataPlaneDiagnosticsReport` per
-enrolled hosted cluster in its hosted control plane namespace. The report covers
-all of the cluster's NodePools and can carry future checks for NodePool state
-and worker upgrade progress. The first check is advisory and reports when a
-customer `PodDisruptionBudget` could prevent eviction of a worker Pod. OCM and
-ROSA provide the customer entry points.
+The HyperShift Operator runs a management-side observer and creates one internal
+`DataPlaneDiagnosticsReport` per enrolled hosted cluster in its hosted control
+plane namespace. The first check, `StructuralPodDisruptionBudgetDrain`, reports
+at cluster scope when a customer `PodDisruptionBudget` could prevent eviction of
+a worker Pod. The result is advisory. NodePool state and worker upgrade progress
+are candidates for future checks.
+[HyperShift implementation PR #10165](https://github.com/openshift/hypershift/pull/10165) ·
+[Report schema](api/hypershift/v1beta1/dataplanediagnosticsreport_types.go)
 
 ## Deploy and enroll the observer
 
-Run the observer as a separate Deployment in each enrolled hosted control plane
-namespace. The Deployment runs `hypershift-operator cluster-diagnostics-observer`
+The management controller creates a separate observer Deployment in each
+enrolled hosted control plane namespace. It runs
+`hypershift-operator cluster-diagnostics-observer`
 from the running HyperShift Operator image by default. Set the operator's
 `--cluster-diagnostics-observer-image` flag to select a different management
 image. For a private image, create a `kubernetes.io/dockerconfigjson` Secret in
@@ -23,10 +25,11 @@ it during periodic maintenance. With the flag unset, the observer uses the
 management cluster's node-level registry credentials or a publicly pullable
 image. Validate a pull on a node without a cached observer image.
 
-The management cluster release can update existing and new hosted clusters
-independently of their OpenShift releases. Validate the internal Kubernetes API
-connection, credential rotation, and required guest and management APIs across
-supported versions before expanding enrollment.
+The management-side HyperShift Operator controls the observer image and rollout
+independently of the hosted cluster's OpenShift release. Validate the internal
+Kubernetes API connection, credential rotation, and required guest and
+management APIs across supported versions before expanding enrollment.
+[Diagnostics controller](hypershift-operator/diagnostics/controller/controller.go)
 
 HyperShift Operator creates the control plane namespace and the
 `HostedControlPlane`. After the `HostedControlPlane` exists, the management
@@ -40,22 +43,24 @@ credentials and its first result.
 For the AWS pilot, management cluster administrators enroll a `HostedControlPlane`
 by setting `hypershift.openshift.io/cluster-diagnostics: "true"` on it. Removing
 the annotation opts it out. The controller owns the report's
-`spec.observationPolicy`. When the operator starts with the Default feature set,
-it also stops existing observers and removes their management and guest access.
-If the guest API is temporarily unavailable, the controller retries guest RBAC
-removal and token revocation. Retire any observer left from the HCCO proof of
-concept before enrolling the same hosted control plane so the report has one
-writer.
+`spec.observationPolicy`. Opt-out or switching to the Default feature set
+disables the owned report, stops the observer, and removes its management
+access. The controller retries guest access removal when the guest API is
+unavailable. It removes the report and guest credential Secret after guest
+cleanup succeeds. Retire any observer left from the HCCO proof of concept
+before enrolling the same hosted control plane so the report has one writer.
 
 The management controller uses `service-network-admin-kubeconfig` to provision
-a dedicated guest service account and rotate its short-lived token. The observer mounts
-the `kubeconfig` key from `cluster-diagnostics-kubeconfig` and connects to the
-internal guest kube-apiserver Service. Its guest permissions are limited to
-listing Pods, Nodes, and PodDisruptionBudgets. Its management cluster identity
-reads the `HostedControlPlane`, Cluster API Machines and drain rules, and
-patches only its report status. It prefers the Cluster API `v1beta2` Machine API
-and falls back to `v1beta1` when required. When enrollment ends or the `HostedControlPlane`
-is replaced, require a fresh report for the current enrollment and UID.
+a dedicated guest service account and rotate its short-lived token. The observer
+mounts the scoped kubeconfig and token from `cluster-diagnostics-kubeconfig` and
+connects to the internal guest kube-apiserver Service. Its guest permissions are
+limited to listing Pods, Nodes, and PodDisruptionBudgets. Its management identity
+reads the named `HostedControlPlane` and report, lists Cluster API Machines and
+drain rules in the control plane namespace, and patches the named report's
+status. It prefers the Cluster API `v1beta2` Machine API and falls back to
+`v1beta1` when required. A replacement `HostedControlPlane` requires a fresh
+report tied to the new UID.
+[Guest credential controller](hypershift-operator/diagnostics/controller/credentials.go)
 
 ## Exercise the observer
 
@@ -73,9 +78,12 @@ activation and opt-out.
 
 The observer checks explicit budgets that allow zero voluntary disruptions. It
 checks for current status, no eviction headroom, and an eligible Pod on a
-verified worker. It uses bounded reads on a jittered two-minute interval. Scan
-limits or unavailable input can leave coverage partial or unavailable. A fresh,
-complete empty observation clears old findings.
+verified worker. It uses bounded reads on a jittered two-minute interval.
+Observations expire five minutes after `checkedAt`. Scan limits or unavailable
+input can leave coverage partial or unavailable. A fresh, complete empty
+observation clears old findings. An incomplete empty scan retains any fresh
+confirmed findings with their original expiry.
+[Observer implementation](hypershift-operator/diagnostics/observer/observer.go)
 
 ## Relay the result with Advanced Cluster Management
 
@@ -90,13 +98,13 @@ Version 1 of the feedback string carries `reportUID`,
 Site reliability engineers can read exact resource names from the typed status
 on the management cluster.
 
-The proposed relay uses one diagnostics `ManifestWork` per enrolled hosted
-cluster. It requires an Advanced Cluster Management work agent with `ReadOnly`
-feedback. Clusters Service would own the `ManifestWork` in the registered
-management cluster's namespace on the service cluster hub. The name
-`<cluster-id>-00-diagnostics` uses the Clusters Service infix reserved for
-internal ManifestWorks. Future checks can share the diagnostics ManifestWork
-after the snapshot contract is extended.
+The draft Clusters Service endpoint reads one `ManifestWork` named
+`<cluster-id>-00-diagnostics` in the assigned management cluster's namespace on
+the ACM hub. For staging, create the work using the example below and grant the
+ACM work agent scoped read access. In the proposed production lifecycle,
+Clusters Service creates the work on enrollment and removes it on opt-out or
+cluster deletion. Future checks can use the same work after the feedback schema
+is extended.
 
 The agent needs read access to the named report and its `HostedControlPlane`.
 Both entries reference existing objects. HyperShift Operator creates the
@@ -109,9 +117,8 @@ Set `api.openshift.com/ignore: "true"` when creating the ManifestWork to filter
 its events before they enter Clusters Service's lifecycle reconciliation queue.
 An observation can refresh `checkedAt` and `expiresAt` while the findings stay
 the same. The shared informer can still receive those updates. Omit the
-lifecycle creation annotation and lifecycle label selectors. Clusters Service
-can read the ManifestWork by name when serving a preview and remove it through
-the diagnostics lifecycle on opt-out or cluster deletion.
+lifecycle creation annotation and lifecycle label selectors. Use the name in the
+example so the draft endpoint can look up the work directly.
 
 ```yaml
 apiVersion: work.open-cluster-management.io/v1
@@ -177,11 +184,35 @@ fresh empty observation. Verify that feedback refreshes without queueing cluster
 lifecycle reconciliation and that the report survives ManifestWork deletion.
 Clean up the trial ManifestWork separately from cluster deletion.
 
-For the preview, Clusters Service checks caller access, cluster assignment, and
-enrollment before reading the known ManifestWork. It validates the snapshot
-against the relayed report UID, generation and observation policy, the
-HostedControlPlane UID, and the source timestamp and expiry. Clusters Service
-invalidates results on known opt-out or cluster replacement. Source expiry
-bounds the use of cached feedback if the relay has yet to observe a change. The
-OpenShift Cluster Manager endpoint and the `rosa` preview are follow-up changes
-in their respective repositories.
+## Read the result through OCM
+
+Clusters Service checks cluster read access and the AWS ROSA HCP management
+assignment before reading the ManifestWork. It then validates the relayed
+`observationPolicy`, report UID and generation, `HostedControlPlane` UID, and
+source timestamps. Observed opt-out and cluster replacement invalidate the
+result. Source expiry bounds the age of feedback during relay delays.
+[OCM endpoint implementation](https://github.com/openshift-online/rosa-clusters-service/pull/339) ·
+[MCS-1736](https://redhat.atlassian.net/browse/MCS-1736)
+
+With the draft endpoint and staging relay deployed, run the following command
+using the OCM cluster ID.
+
+```sh
+ocm get "/api/clusters_mgmt/v1/clusters/$OCM_CLUSTER_ID/data_plane_diagnostics"
+```
+
+Valid feedback provides the check scope, coverage and timestamps, plus the
+confirmed blocker count when known. A fresh, complete scan with zero blockers
+returns `available` with a count of zero. A partial scan can return
+`available` with a positive count. Incomplete scans without confirmed blockers
+and missing, disabled, stale, or mismatched feedback return `unknown`.
+Exact PodDisruptionBudget and workload names remain in the management-side
+report.
+
+## ROSA upgrade warning
+
+The planned changes to `rosa upgrade cluster` and `rosa upgrade machinepool`
+will use the OCM endpoint to warn about fresh, confirmed PDB blockers when
+scheduling a ROSA HCP upgrade. The warning is advisory, and the existing
+scheduling flow proceeds when diagnostics are disabled or unavailable.
+[MCS-1753](https://redhat.atlassian.net/browse/MCS-1753)
